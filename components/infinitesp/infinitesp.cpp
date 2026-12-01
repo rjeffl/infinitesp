@@ -2273,17 +2273,38 @@ void InfinitESPComponent::diag_scan_finish_device_(bool absent) {
 }
 
 void InfinitESPComponent::diag_service_(uint32_t now, uint32_t bus_idle_ms, bool holdoff) {
-  // REG? mailbox: send the requested read once, then age it out.
+  // bus_idle_ms was computed once at the top of loop(), before this
+  // iteration's pollers ran. If one of them (fast poll, slow poll, ODU poll,
+  // discovery, write drain) or a reactive reply has transmitted since, the
+  // caller's value is stale: sending now puts a second frame on the wire a
+  // few ms behind the first, and the thermostat answers at most one of them
+  // (the same back-to-back failure the slow-poll gate in loop() documents).
+  // Re-check the 200 ms post-transmit busy window here, for every TX below.
+  const bool own_tx_recent = last_own_tx_ms_ != 0 && (millis() - last_own_tx_ms_) < DIAG_OWN_TX_BUSY_MS;
+  const bool tx_ok = !own_tx_recent && !holdoff;
+
+  // REG? mailbox: send the requested read, retry once on silence, then
+  // report timeout. Bus replies arrive in tens of ms, so a short per-try
+  // deadline keeps a miss cheap for the port-23 client.
   if (diag_read_.phase == DiagReadState::REQUESTED) {
-    std::vector<uint8_t> payload = {0x00, (uint8_t) (diag_read_.reg >> 8), (uint8_t) diag_read_.reg};
-    transmit_frame_(diag_read_.dest, 0x01, ADDR_FAKESAM, 0x01, FUNC_READ, payload);
-    diag_read_.phase = DiagReadState::SENT;
-    diag_read_.deadline_ms = now + POLL_REPLY_TIMEOUT_MS;
+    if (tx_ok) {
+      std::vector<uint8_t> payload = {0x00, (uint8_t) (diag_read_.reg >> 8), (uint8_t) diag_read_.reg};
+      transmit_frame_(diag_read_.dest, 0x01, ADDR_FAKESAM, 0x01, FUNC_READ, payload);
+      diag_read_.phase = DiagReadState::SENT;
+      diag_read_.deadline_ms = millis() + DIAG_READ_TIMEOUT_MS;
+    }
   } else if (diag_read_.phase == DiagReadState::SENT && !diag_read_.ready) {
     if ((int32_t) (now - diag_read_.deadline_ms) >= 0) {
-      diag_read_.reply = DiagReply{};  // ok=false, timeout
-      diag_read_.ready = true;
-      diag_read_.phase = DiagReadState::IDLE;
+      if (diag_read_.attempts_left > 0) {
+        diag_read_.attempts_left--;
+        diag_read_.phase = DiagReadState::REQUESTED;  // resend at the next clear gap
+        ESP_LOGI("InfinitESP", "DIAG READ %04X from %02X: no reply, retrying", diag_read_.reg, diag_read_.dest);
+      } else {
+        diag_read_.reply = DiagReply{};  // ok=false, timeout
+        diag_read_.ready = true;
+        diag_read_.phase = DiagReadState::IDLE;
+        ESP_LOGW("InfinitESP", "DIAG READ %04X from %02X: no reply", diag_read_.reg, diag_read_.dest);
+      }
     }
   }
 
@@ -2291,7 +2312,7 @@ void InfinitESPComponent::diag_service_(uint32_t now, uint32_t bus_idle_ms, bool
   // (ADR: WRITE frames queue behind the bus-idle gate), ACK-wait, bounded
   // retries, then ready with the outcome.
   if (diag_write_.phase == DiagWriteState::QUEUED && (int32_t) (now - diag_write_.fire_ms) >= 0 &&
-      bus_idle_ms > 50 && !holdoff) {
+      bus_idle_ms > 50 && tx_ok) {
     transmit_frame_(diag_write_.dst, 0x01, ADDR_FAKESAM, 0x01, FUNC_WRITE, diag_write_.payload);
     diag_write_.attempts++;
     diag_write_.phase = DiagWriteState::WAIT_ACK;
@@ -2376,7 +2397,7 @@ void InfinitESPComponent::diag_service_(uint32_t now, uint32_t bus_idle_ms, bool
 
   // Fire the next tabledef probe, pace-gated and idle-gated.
   if (!diag_scan_.outstanding && diag_scan_.next_table <= 0xFF &&
-      (now - diag_scan_.last_probe_ms) >= DIAG_SCAN_PROBE_INTERVAL_MS && bus_idle_ms > 50 && !holdoff) {
+      (now - diag_scan_.last_probe_ms) >= DIAG_SCAN_PROBE_INTERVAL_MS && bus_idle_ms > 50 && tx_ok) {
     uint8_t table = (uint8_t) diag_scan_.next_table++;
     std::vector<uint8_t> payload = {0x00, table, TABLEDEF_ROW};
     transmit_frame_(diag_scan_.cur_addr, 0x01, ADDR_FAKESAM, 0x01, FUNC_READ, payload);
@@ -2489,6 +2510,7 @@ bool InfinitESPComponent::diag_read_request(uint8_t dest, uint16_t reg) {
     return false;  // 46xx credential/dealer class: never served as hex
   diag_read_.dest = dest;
   diag_read_.reg = reg;
+  diag_read_.attempts_left = DIAG_READ_ATTEMPTS - 1;
   diag_read_.phase = DiagReadState::REQUESTED;
   return true;
 }

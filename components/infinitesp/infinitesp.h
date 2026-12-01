@@ -1640,9 +1640,16 @@ class InfinitESPComponent : public Component, public uart::UARTDevice {
     uint8_t dest{0};
     uint16_t reg{0};
     uint32_t deadline_ms{0};
+    uint8_t attempts_left{0};
     bool ready{false};
     DiagReply reply;
   } diag_read_;
+  // REG? per-try reply deadline and total sends (first + retries). Separate
+  // from POLL_REPLY_TIMEOUT_MS, which the pollers' miss accounting relies on.
+  static const uint32_t DIAG_READ_TIMEOUT_MS = 1000;
+  static const uint8_t DIAG_READ_ATTEMPTS = 2;
+  // Post-transmit busy window, matching the 200 ms in loop()'s bus_idle_ms.
+  static const uint32_t DIAG_OWN_TX_BUSY_MS = 200;
   static const uint8_t DIAG_WRITE_ATTEMPTS = 3;
   struct DiagWriteState {
     enum Phase : uint8_t { IDLE = 0, QUEUED, WAIT_ACK };
